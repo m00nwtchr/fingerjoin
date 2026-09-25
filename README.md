@@ -113,6 +113,65 @@ helm install fingerjoin oci://ghcr.io/m00nwtchr/charts/fingerjoin -n fingerjoin 
 fingerjoin needs `get`/`list`/`watch` on `httproutes.gateway.networking.k8s.io`
 cluster-wide; the chart ships the ClusterRole and binding.
 
+### External (non-Kubernetes) backends
+
+Discovery is Service-based, so a WebFinger server outside the cluster is registered by an
+annotated Service that points at it. fingerjoin always dials
+`<service>.<namespace>.svc.<cluster domain>:<port>`, and cluster DNS routes that name to the
+external server.
+
+With an `ExternalName` Service (the target has a DNS name):
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: legacy-social
+  namespace: apps
+  annotations:
+    fingerjoin.naktis.eu/webfinger: "true"
+spec:
+  type: ExternalName
+  externalName: social.internal.example.net
+  ports:
+    - name: http
+      port: 8080
+```
+
+With a selectorless Service and a manual EndpointSlice (the target is a fixed IP):
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: legacy-social
+  namespace: apps
+  annotations:
+    fingerjoin.naktis.eu/webfinger: "true"
+spec:
+  ports:
+    - name: http
+      port: 8080
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: legacy-social-1
+  namespace: apps
+  labels:
+    kubernetes.io/service-name: legacy-social
+addressType: IPv4
+ports:
+  - name: http
+    port: 8080
+endpoints:
+  - addresses: ["192.0.2.10"]
+```
+
+In both cases the request's `Host` header (and, with `fingerjoin.naktis.eu/https: "true"`,
+the TLS server name) is the Service FQDN, not the external host name. The external server
+must accept that name — plain HTTP, or a certificate that covers the Service FQDN.
+
 ## Development
 
 ```sh
