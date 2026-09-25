@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// A single JRD link (RFC 7033 §4.4.4).
 ///
@@ -55,15 +55,15 @@ pub fn parse_jrd(bytes: &[u8]) -> Result<JrdResource, Error> {
 /// Merge JRD responses from multiple backends into one document.
 ///
 /// Backends with a higher priority value win: the first non-empty subject is
-/// kept, links are deduplicated by (`rel`, `href`) keeping the first seen, and
-/// properties keep the first value per key. Aliases are concatenated and
+/// kept, links are deduplicated by (`rel`, `href`, extra members) keeping the
+/// first seen, and properties keep the first value per key. Aliases are concatenated and
 /// deduplicated. Links without a `rel` are dropped (rel is required by RFC
 /// 7033 §4.4.4.1).
 pub fn merge_jrd(mut responses: Vec<(u16, JrdResource)>) -> JrdResource {
     responses.sort_by_key(|r| std::cmp::Reverse(r.0));
 
     let mut result = JrdResource::default();
-    let mut seen_links: HashSet<(String, Option<String>)> = HashSet::new();
+    let mut seen_links: HashSet<(String, Option<String>, String)> = HashSet::new();
     let mut seen_aliases: HashSet<String> = HashSet::new();
 
     for (_, resp) in responses {
@@ -85,7 +85,12 @@ pub fn merge_jrd(mut responses: Vec<(u16, JrdResource)>) -> JrdResource {
             let Some(rel) = link.rel.clone() else {
                 continue;
             };
-            if seen_links.insert((rel, link.href.clone())) {
+            // Extra members are part of the key: href-less links such as the
+            // OStatus subscribe rel differ only in their `template`. Sorted so
+            // the key does not depend on HashMap iteration order.
+            let extra = serde_json::to_string(&link.extra.iter().collect::<BTreeMap<_, _>>())
+                .unwrap_or_default();
+            if seen_links.insert((rel, link.href.clone(), extra)) {
                 result.links.push(link);
             }
         }
@@ -205,6 +210,26 @@ mod tests {
         let merged = merge_jrd(vec![(50, a), (50, b)]);
         assert_eq!(merged.aliases.len(), 3);
         // Same (rel, href) from both backends collapses to one link.
+        assert_eq!(merged.links.len(), 1);
+    }
+
+    #[test]
+    fn test_merge_keeps_links_differing_only_in_template() {
+        let a = jrd(
+            r#"{"links":[{"rel":"http://ostatus.org/schema/1.0/subscribe","template":"https://a.example.com/authorize_interaction?uri={uri}"}]}"#,
+        );
+        let b = jrd(
+            r#"{"links":[{"rel":"http://ostatus.org/schema/1.0/subscribe","template":"https://b.example.com/authorize_interaction?uri={uri}"}]}"#,
+        );
+        let merged = merge_jrd(vec![(50, a.clone()), (60, b)]);
+        assert_eq!(merged.links.len(), 2);
+        assert_eq!(
+            merged.links[0].extra["template"],
+            "https://b.example.com/authorize_interaction?uri={uri}"
+        );
+
+        // Identical href-less links still collapse to one.
+        let merged = merge_jrd(vec![(50, a.clone()), (60, a)]);
         assert_eq!(merged.links.len(), 1);
     }
 

@@ -8,6 +8,12 @@ pub enum Error {
     #[error("invalid resource format: {0}")]
     InvalidResource(String),
 
+    #[error("resource domain not served: {0}")]
+    UnservedDomain(String),
+
+    #[error("missing or invalid Host header")]
+    InvalidHost,
+
     #[error("no backends available")]
     NoBackends,
 
@@ -26,7 +32,9 @@ impl axum::response::IntoResponse for Error {
         use axum::http::StatusCode;
 
         let (status, msg) = match &self {
-            Error::InvalidResource(_) => (StatusCode::BAD_REQUEST, self.to_string()),
+            Error::InvalidResource(_) | Error::UnservedDomain(_) | Error::InvalidHost => {
+                (StatusCode::BAD_REQUEST, self.to_string())
+            }
             Error::NoBackends => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "no backends configured".to_string(),
@@ -46,9 +54,17 @@ impl axum::response::IntoResponse for Error {
             "error": msg
         });
 
+        // Definitive negatives may be cached briefly; bad requests and
+        // transient failures must never be.
+        let cache_control = match status {
+            StatusCode::NOT_FOUND | StatusCode::GONE => "max-age=60",
+            _ => "no-store",
+        };
+
         let mut builder = axum::response::Response::builder()
             .status(status)
-            .header("Content-Type", "application/json");
+            .header("Content-Type", "application/json")
+            .header("Cache-Control", cache_control);
 
         // 503s are transient while the watcher recovers.
         if matches!(self, Error::NoBackends) {

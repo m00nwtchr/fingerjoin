@@ -6,7 +6,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{Query, State},
-    http::{Method, StatusCode},
+    http::{HeaderMap, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -18,10 +18,35 @@ use tracing::{Level, debug, info, warn};
 /// Cap on concurrent backend requests per incoming query.
 const MAX_IN_FLIGHT: usize = 10;
 
+/// host-meta documents are static per host, so they may be cached for long.
+const HOST_META_CACHE_CONTROL: &str = "max-age=3600, public";
+
 #[derive(Clone)]
 pub struct AppState {
     pub backends: Arc<BackendState>,
     pub client: reqwest::Client,
+    /// Lowercased domains this instance answers for; empty answers for any.
+    pub served_domains: Arc<Vec<String>>,
+}
+
+impl AppState {
+    fn serves(&self, host: &str) -> bool {
+        self.served_domains.is_empty()
+            || self
+                .served_domains
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(host))
+    }
+}
+
+/// The domain a resource belongs to: the part after the last `@` for `acct:`
+/// and `mailto:`, the URL host for `http(s):`. Other schemes have none.
+fn resource_host(resource: &url::Url) -> Option<&str> {
+    match resource.scheme() {
+        "acct" | "mailto" => resource.path().rsplit_once('@').map(|(_, h)| h),
+        "http" | "https" => resource.host_str(),
+        _ => None,
+    }
 }
 
 pub fn app(state: AppState) -> Router {
@@ -33,6 +58,8 @@ pub fn app(state: AppState) -> Router {
 
     let webfinger = Router::new()
         .route("/.well-known/webfinger", get(handle_webfinger))
+        .route("/.well-known/host-meta", get(handle_host_meta))
+        .route("/.well-known/host-meta.json", get(handle_host_meta_json))
         .layer(cors)
         .layer(
             TraceLayer::new_for_http()
@@ -63,8 +90,13 @@ async fn handle_webfinger(
     // RFC 7033 allows any URI as the resource: acct:, https:, mailto:, ...
     // Mastodon and friends answer https: lookups, so only reject values that
     // are not absolute URIs at all.
-    if url::Url::parse(&resource).is_err() {
+    let Ok(parsed) = url::Url::parse(&resource) else {
         return Err(Error::InvalidResource(resource));
+    };
+
+    if !state.served_domains.is_empty() && !resource_host(&parsed).is_some_and(|h| state.serves(h))
+    {
+        return Err(Error::UnservedDomain(resource));
     }
 
     let rels: Vec<String> = params
@@ -114,8 +146,81 @@ async fn handle_webfinger(
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "application/jrd+json")
+        .header("Cache-Control", "max-age=300, public")
         .body(Body::from(body))
         .expect("static response must build"))
+}
+
+/// The `lrdd` template pointing at this host's WebFinger endpoint (RFC 6415).
+///
+/// The host comes from the Host header (or the HTTP/2 `:authority`) and is
+/// round-tripped through URL parsing so that only a plain `host[:port]` can
+/// reach the documents. Hosts outside `SERVED_DOMAINS` get a 404.
+fn lrdd_template(state: &AppState, headers: &HeaderMap, uri: &Uri) -> Result<String, Error> {
+    let raw = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| uri.authority().map(|a| a.as_str()))
+        .ok_or(Error::InvalidHost)?;
+    let url = url::Url::parse(&format!("https://{raw}")).map_err(|_| Error::InvalidHost)?;
+    let host = url.host_str().ok_or(Error::InvalidHost)?;
+    if url.path() != "/"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-.[]:".contains(c))
+    {
+        return Err(Error::InvalidHost);
+    }
+    if !state.serves(host) {
+        return Err(Error::ResourceNotFound);
+    }
+    let authority = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    };
+    Ok(format!(
+        "https://{authority}/.well-known/webfinger?resource={{uri}}"
+    ))
+}
+
+fn host_meta_response(content_type: &str, body: String) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", content_type)
+        .header("Cache-Control", HOST_META_CACHE_CONTROL)
+        .body(Body::from(body))
+        .expect("static response must build")
+}
+
+async fn handle_host_meta(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Result<Response, Error> {
+    let template = lrdd_template(&state, &headers, &uri)?;
+    let body = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <XRD xmlns=\"http://docs.oasis-open.org/ns/xri/xrd-1.0\">\n  \
+         <Link rel=\"lrdd\" template=\"{template}\"/>\n\
+         </XRD>\n"
+    );
+    Ok(host_meta_response("application/xrd+xml", body))
+}
+
+async fn handle_host_meta_json(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Result<Response, Error> {
+    let template = lrdd_template(&state, &headers, &uri)?;
+    let body = serde_json::json!({
+        "links": [{"rel": "lrdd", "template": template}],
+    });
+    Ok(host_meta_response("application/jrd+json", body.to_string()))
 }
 
 async fn handle_healthz(State(state): State<AppState>) -> Response {
@@ -160,6 +265,7 @@ mod tests {
         AppState {
             backends: st,
             client: mock_client(),
+            served_domains: Arc::new(vec![]),
         }
     }
 
@@ -176,6 +282,23 @@ mod tests {
             .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
             .await
             .unwrap()
+    }
+
+    async fn get_with_host(state: AppState, uri: &str, host: &str) -> Response {
+        app(state)
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("host", host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    fn header<'a>(resp: &'a Response, name: &str) -> Option<&'a str> {
+        resp.headers().get(name).map(|v| v.to_str().unwrap())
     }
 
     async fn body_json(resp: Response) -> serde_json::Value {
@@ -266,6 +389,14 @@ mod tests {
         );
         // Higher priority backend wins the contested property.
         assert_eq!(body["properties"]["http://example.com/ns/variant"], "b");
+        // Subscribe links differing only in `template` both survive.
+        assert_eq!(
+            links
+                .iter()
+                .filter(|l| l["rel"] == "http://ostatus.org/schema/1.0/subscribe")
+                .count(),
+            2
+        );
         // Nonstandard `template` member passes through.
         assert!(
             links
@@ -354,6 +485,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_transient_backend_errors_are_502() {
+        // 408 and 429 say nothing about whether the resource exists, so an
+        // all-transient fan-out must stay retryable rather than become 404.
+        let a = spawn_mock_backend("a").await;
+        for resource in ["acct:slow@example.com", "acct:throttle@example.com"] {
+            let resp = get_response(
+                state_with(vec![backend(&a, 50)]).await,
+                &format!("/.well-known/webfinger?resource={resource}"),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        }
+    }
+
+    #[tokio::test]
     async fn test_mixed_failure_and_not_found_is_502() {
         // One backend says 404, another is down: the answer is unknown, so
         // the retryable status must win over the definitive 404.
@@ -373,11 +519,165 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_cache_control_by_status() {
+        let a = spawn_mock_backend("a").await;
+        let state = state_with(vec![backend(&a, 50)]).await;
+        let cases = [
+            (
+                "acct:alice@example.com",
+                StatusCode::OK,
+                "max-age=300, public",
+            ),
+            (
+                "acct:missing@example.com",
+                StatusCode::NOT_FOUND,
+                "max-age=60",
+            ),
+            ("acct:gone@example.com", StatusCode::GONE, "max-age=60"),
+            ("alice%40example.com", StatusCode::BAD_REQUEST, "no-store"),
+            ("acct:boom@example.com", StatusCode::BAD_GATEWAY, "no-store"),
+        ];
+        for (resource, status, cache) in cases {
+            let resp = get_response(
+                state.clone(),
+                &format!("/.well-known/webfinger?resource={resource}"),
+            )
+            .await;
+            assert_eq!(resp.status(), status, "{resource}");
+            assert_eq!(header(&resp, "cache-control"), Some(cache), "{resource}");
+            assert_eq!(header(&resp, "access-control-allow-origin"), Some("*"));
+        }
+
+        let resp = get_response(
+            state_with(vec![]).await,
+            "/.well-known/webfinger?resource=acct:alice@example.com",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(header(&resp, "cache-control"), Some("no-store"));
+        assert_eq!(header(&resp, "access-control-allow-origin"), Some("*"));
+    }
+
+    #[tokio::test]
+    async fn test_served_domains_scope_resources() {
+        let a = spawn_mock_backend("a").await;
+        let mut state = state_with(vec![backend(&a, 50)]).await;
+        state.served_domains = Arc::new(vec!["example.com".to_string()]);
+
+        for resource in [
+            "acct:alice@example.com",
+            "acct:alice@EXAMPLE.com",
+            "acct:@example.com",
+            "https://example.com/users/alice",
+            "mailto:alice@example.com",
+        ] {
+            let resp = get_response(
+                state.clone(),
+                &format!("/.well-known/webfinger?resource={resource}"),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "{resource}");
+        }
+
+        for resource in [
+            "acct:alice@other.example",
+            "acct:alice@sub.example.com",
+            "https://sub.example.com/users/alice",
+            "mailto:alice@other.example",
+            "urn:example:alice",
+        ] {
+            let resp = get_response(
+                state.clone(),
+                &format!("/.well-known/webfinger?resource={resource}"),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{resource}");
+            assert_eq!(header(&resp, "cache-control"), Some("no-store"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_unset_served_domains_answers_any_domain() {
+        let a = spawn_mock_backend("a").await;
+        let resp = get_response(
+            state_with(vec![backend(&a, 50)]).await,
+            "/.well-known/webfinger?resource=acct:alice@anything.example",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_host_meta_xrd() {
+        let resp = get_with_host(
+            state_with(vec![]).await,
+            "/.well-known/host-meta",
+            "Example.com",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(header(&resp, "content-type"), Some("application/xrd+xml"));
+        assert_eq!(header(&resp, "cache-control"), Some("max-age=3600, public"));
+        assert_eq!(header(&resp, "access-control-allow-origin"), Some("*"));
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(body.contains(r#"<XRD xmlns="http://docs.oasis-open.org/ns/xri/xrd-1.0">"#));
+        assert!(body.contains(
+            r#"<Link rel="lrdd" template="https://example.com/.well-known/webfinger?resource={uri}"/>"#
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_host_meta_json() {
+        let resp = get_with_host(
+            state_with(vec![]).await,
+            "/.well-known/host-meta.json",
+            "example.com:8443",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(header(&resp, "content-type"), Some("application/jrd+json"));
+        assert_eq!(header(&resp, "cache-control"), Some("max-age=3600, public"));
+        assert_eq!(header(&resp, "access-control-allow-origin"), Some("*"));
+        let body = body_json(resp).await;
+        assert_eq!(
+            body,
+            serde_json::json!({"links": [{
+                "rel": "lrdd",
+                "template": "https://example.com:8443/.well-known/webfinger?resource={uri}",
+            }]})
+        );
+    }
+
+    #[tokio::test]
+    async fn test_host_meta_respects_served_domains() {
+        let mut state = state_with(vec![]).await;
+        state.served_domains = Arc::new(vec!["example.com".to_string()]);
+        for path in ["/.well-known/host-meta", "/.well-known/host-meta.json"] {
+            let ok = get_with_host(state.clone(), path, "example.com").await;
+            assert_eq!(ok.status(), StatusCode::OK, "{path}");
+            let other = get_with_host(state.clone(), path, "other.example").await;
+            assert_eq!(other.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_host_meta_rejects_malformed_host() {
+        for host in ["a@example.com", "example.com/x", "exa\"mple.com"] {
+            let resp =
+                get_with_host(state_with(vec![]).await, "/.well-known/host-meta", host).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{host}");
+            assert_eq!(header(&resp, "cache-control"), Some("no-store"));
+        }
+    }
+
+    #[tokio::test]
     async fn test_readiness_gates_on_first_sync() {
         let st = Arc::new(BackendState::new());
         let state = AppState {
             backends: st.clone(),
             client: mock_client(),
+            served_domains: Arc::new(vec![]),
         };
 
         let resp = get_response(state.clone(), "/readyz").await;
@@ -395,6 +695,7 @@ mod tests {
         let state = AppState {
             backends: st,
             client: mock_client(),
+            served_domains: Arc::new(vec![]),
         };
         let resp = get_response(state, "/healthz").await;
         assert_eq!(resp.status(), StatusCode::OK);

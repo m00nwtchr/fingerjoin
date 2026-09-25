@@ -1,7 +1,8 @@
 //! In-process mock WebFinger backend for tests.
 //!
 //! Behavior keys off the local part of the queried resource:
-//! `missing` → 404, `gone` → 410, `boom` → 500, `huge` → an oversized body,
+//! `missing` → 404, `gone` → 410, `boom` → 500, `slow` → 408,
+//! `throttle` → 429, `huge` → an oversized body,
 //! `decline` → 400 from variant "a" only (mimicking GoToSocial rejecting
 //! `acct:@domain` while other backends still answer), anything else → a JRD
 //! echoing the resource as subject, with links and aliases parameterized by
@@ -57,6 +58,12 @@ async fn mock_handler(
     }
     if resource.contains("boom") {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    if resource.contains("slow") {
+        return StatusCode::REQUEST_TIMEOUT.into_response();
+    }
+    if resource.contains("throttle") {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
     if resource.contains("decline") && variant == "a" {
         return StatusCode::BAD_REQUEST.into_response();
