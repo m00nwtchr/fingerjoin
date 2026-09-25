@@ -8,6 +8,9 @@ pub enum Error {
     #[error("invalid resource format: {0}")]
     InvalidResource(String),
 
+    #[error("resource domain not served: {0}")]
+    UnservedDomain(String),
+
     #[error("no backends available")]
     NoBackends,
 
@@ -26,7 +29,9 @@ impl axum::response::IntoResponse for Error {
         use axum::http::StatusCode;
 
         let (status, msg) = match &self {
-            Error::InvalidResource(_) => (StatusCode::BAD_REQUEST, self.to_string()),
+            Error::InvalidResource(_) | Error::UnservedDomain(_) => {
+                (StatusCode::BAD_REQUEST, self.to_string())
+            }
             Error::NoBackends => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "no backends configured".to_string(),

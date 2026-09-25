@@ -22,6 +22,28 @@ const MAX_IN_FLIGHT: usize = 10;
 pub struct AppState {
     pub backends: Arc<BackendState>,
     pub client: reqwest::Client,
+    /// Lowercased domains this instance answers for; empty answers for any.
+    pub served_domains: Arc<Vec<String>>,
+}
+
+impl AppState {
+    fn serves(&self, host: &str) -> bool {
+        self.served_domains.is_empty()
+            || self
+                .served_domains
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(host))
+    }
+}
+
+/// The domain a resource belongs to: the part after the last `@` for `acct:`
+/// and `mailto:`, the URL host for `http(s):`. Other schemes have none.
+fn resource_host(resource: &url::Url) -> Option<&str> {
+    match resource.scheme() {
+        "acct" | "mailto" => resource.path().rsplit_once('@').map(|(_, h)| h),
+        "http" | "https" => resource.host_str(),
+        _ => None,
+    }
 }
 
 pub fn app(state: AppState) -> Router {
@@ -63,8 +85,13 @@ async fn handle_webfinger(
     // RFC 7033 allows any URI as the resource: acct:, https:, mailto:, ...
     // Mastodon and friends answer https: lookups, so only reject values that
     // are not absolute URIs at all.
-    if url::Url::parse(&resource).is_err() {
+    let Ok(parsed) = url::Url::parse(&resource) else {
         return Err(Error::InvalidResource(resource));
+    };
+
+    if !state.served_domains.is_empty() && !resource_host(&parsed).is_some_and(|h| state.serves(h))
+    {
+        return Err(Error::UnservedDomain(resource));
     }
 
     let rels: Vec<String> = params
@@ -161,6 +188,7 @@ mod tests {
         AppState {
             backends: st,
             client: mock_client(),
+            served_domains: Arc::new(vec![]),
         }
     }
 
@@ -441,11 +469,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_served_domains_scope_resources() {
+        let a = spawn_mock_backend("a").await;
+        let mut state = state_with(vec![backend(&a, 50)]).await;
+        state.served_domains = Arc::new(vec!["example.com".to_string()]);
+
+        for resource in [
+            "acct:alice@example.com",
+            "acct:alice@EXAMPLE.com",
+            "acct:@example.com",
+            "https://example.com/users/alice",
+            "mailto:alice@example.com",
+        ] {
+            let resp = get_response(
+                state.clone(),
+                &format!("/.well-known/webfinger?resource={resource}"),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "{resource}");
+        }
+
+        for resource in [
+            "acct:alice@other.example",
+            "acct:alice@sub.example.com",
+            "https://sub.example.com/users/alice",
+            "mailto:alice@other.example",
+            "urn:example:alice",
+        ] {
+            let resp = get_response(
+                state.clone(),
+                &format!("/.well-known/webfinger?resource={resource}"),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{resource}");
+            assert_eq!(header(&resp, "cache-control"), Some("no-store"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_unset_served_domains_answers_any_domain() {
+        let a = spawn_mock_backend("a").await;
+        let resp = get_response(
+            state_with(vec![backend(&a, 50)]).await,
+            "/.well-known/webfinger?resource=acct:alice@anything.example",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn test_readiness_gates_on_first_sync() {
         let st = Arc::new(BackendState::new());
         let state = AppState {
             backends: st.clone(),
             client: mock_client(),
+            served_domains: Arc::new(vec![]),
         };
 
         let resp = get_response(state.clone(), "/readyz").await;
@@ -463,6 +541,7 @@ mod tests {
         let state = AppState {
             backends: st,
             client: mock_client(),
+            served_domains: Arc::new(vec![]),
         };
         let resp = get_response(state, "/healthz").await;
         assert_eq!(resp.status(), StatusCode::OK);

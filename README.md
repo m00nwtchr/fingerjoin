@@ -71,6 +71,7 @@ spec:
 | `RUST_LOG` | `info` | [tracing filter](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html), e.g. `info,fingerjoin=debug` |
 | `LOG_FORMAT` | text | Set to `json` for structured JSON logs |
 | `EXTRA_CA_CERTS` | — | Path to a PEM bundle of additional CA certificates to trust for HTTPS backends (e.g. an in-cluster CA) |
+| `SERVED_DOMAINS` | — | Comma-separated domains to answer for (chart value `controllers.main.containers.main.env.SERVED_DOMAINS`). When set, a resource whose domain is not listed gets `400`: the host after `@` for `acct:` and `mailto:`, the URL host for `http(s):`. Matching is case-insensitive and exact — subdomains must be listed. Unset or empty answers for any domain |
 
 ## Endpoints
 
@@ -86,7 +87,7 @@ only given when every backend answered:
 | Status | Meaning |
 |---|---|
 | `200` | At least one backend returned a JRD |
-| `400` | `resource` parameter missing or not a URI |
+| `400` | `resource` parameter missing, not a URI, or outside `SERVED_DOMAINS` |
 | `404` | Every backend answered, none knows the resource (backend 404s and 4xx declines both count; 408 and 429 do not) |
 | `410` | Every backend answered, at least one reports the resource permanently gone |
 | `502` | At least one backend failed (timeout, 5xx, 408, 429, bad JRD) and none succeeded — retryable, never cached as "no such user" |

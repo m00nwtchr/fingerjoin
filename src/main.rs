@@ -73,6 +73,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cluster_domain =
         std::env::var("CLUSTER_DOMAIN").unwrap_or_else(|_| "cluster.local".to_string());
+    // Comma-separated; unset or empty answers for any domain.
+    let served_domains: Vec<String> = std::env::var("SERVED_DOMAINS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|d| d.trim().to_ascii_lowercase())
+        .filter(|d| !d.is_empty())
+        .collect();
     let port = match std::env::var("PORT") {
         Err(_) => 8080,
         Ok(v) => v.parse::<u16>().unwrap_or_else(|_| {
@@ -84,6 +91,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!(
         version = env!("CARGO_PKG_VERSION"),
         cluster_domain = %cluster_domain,
+        served_domains = ?served_domains,
         port,
         "starting fingerjoin"
     );
@@ -101,6 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = http::app(http::AppState {
         backends: state,
         client: build_backend_client()?,
+        served_domains: Arc::new(served_domains),
     });
 
     let listener = tokio::net::TcpListener::bind(format!("[::]:{port}")).await?;

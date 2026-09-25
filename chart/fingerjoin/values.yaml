@@ -12,7 +12,8 @@ controllers:
           digest: ""
           pullPolicy: IfNotPresent
 
-        # env:
+        env:
+          SERVED_DOMAINS: ""               # comma-separated domains to answer for; empty answers for any
         #   CLUSTER_DOMAIN: cluster.local  # override if your cluster uses a custom domain
         #   PORT: "8080"                   # override the listen port
         #   LOG_FORMAT: json               # structured JSON logs
