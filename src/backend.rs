@@ -30,7 +30,7 @@ pub enum FetchOutcome {
     /// form (e.g. GoToSocial rejects `acct:@domain` with 400). Definitive
     /// like a 404, so it must not poison the aggregate into a 502.
     Declined,
-    /// Transport error, 5xx, oversized or unparseable body.
+    /// Transport error, 5xx, 408/429, oversized or unparseable body.
     Failed,
 }
 
@@ -91,6 +91,12 @@ pub async fn fetch_jrd(
         StatusCode::GONE => {
             debug!(backend = %backend.name, "backend reports the resource gone");
             return FetchOutcome::Gone;
+        }
+        StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS => {
+            // Transient: the backend may well know the resource, so this must
+            // not count towards a definitive 404.
+            warn!(backend = %backend.name, status = %status, "backend temporarily unavailable");
+            return FetchOutcome::Failed;
         }
         s if s.is_client_error() => {
             debug!(backend = %backend.name, status = %s, "backend declined the resource");
@@ -224,6 +230,15 @@ mod tests {
         assert!(matches!(
             fetch_jrd(&client, &b, "acct:decline@example.com", &[]).await,
             FetchOutcome::Declined
+        ));
+        // 408 and 429 are transient, not a decline.
+        assert!(matches!(
+            fetch_jrd(&client, &b, "acct:slow@example.com", &[]).await,
+            FetchOutcome::Failed
+        ));
+        assert!(matches!(
+            fetch_jrd(&client, &b, "acct:throttle@example.com", &[]).await,
+            FetchOutcome::Failed
         ));
     }
 

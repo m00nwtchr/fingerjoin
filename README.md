@@ -83,9 +83,9 @@ only given when every backend answered:
 |---|---|
 | `200` | At least one backend returned a JRD |
 | `400` | `resource` parameter missing or not a URI |
-| `404` | Every backend answered, none knows the resource (backend 404s and 4xx declines both count) |
+| `404` | Every backend answered, none knows the resource (backend 404s and 4xx declines both count; 408 and 429 do not) |
 | `410` | Every backend answered, at least one reports the resource permanently gone |
-| `502` | At least one backend failed (timeout, 5xx, bad JRD) and none succeeded — retryable, never cached as "no such user" |
+| `502` | At least one backend failed (timeout, 5xx, 408, 429, bad JRD) and none succeeded — retryable, never cached as "no such user" |
 | `503` | No backends registered yet (`Retry-After` set) |
 
 ## Deployment

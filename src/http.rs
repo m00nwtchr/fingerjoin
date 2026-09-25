@@ -354,6 +354,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_transient_backend_errors_are_502() {
+        // 408 and 429 say nothing about whether the resource exists, so an
+        // all-transient fan-out must stay retryable rather than become 404.
+        let a = spawn_mock_backend("a").await;
+        for resource in ["acct:slow@example.com", "acct:throttle@example.com"] {
+            let resp = get_response(
+                state_with(vec![backend(&a, 50)]).await,
+                &format!("/.well-known/webfinger?resource={resource}"),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        }
+    }
+
+    #[tokio::test]
     async fn test_mixed_failure_and_not_found_is_502() {
         // One backend says 404, another is down: the answer is unknown, so
         // the retryable status must win over the definitive 404.
