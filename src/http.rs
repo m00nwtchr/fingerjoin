@@ -114,6 +114,7 @@ async fn handle_webfinger(
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "application/jrd+json")
+        .header("Cache-Control", "max-age=300, public")
         .body(Body::from(body))
         .expect("static response must build"))
 }
@@ -176,6 +177,10 @@ mod tests {
             .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
             .await
             .unwrap()
+    }
+
+    fn header<'a>(resp: &'a Response, name: &str) -> Option<&'a str> {
+        resp.headers().get(name).map(|v| v.to_str().unwrap())
     }
 
     async fn body_json(resp: Response) -> serde_json::Value {
@@ -393,6 +398,46 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn test_cache_control_by_status() {
+        let a = spawn_mock_backend("a").await;
+        let state = state_with(vec![backend(&a, 50)]).await;
+        let cases = [
+            (
+                "acct:alice@example.com",
+                StatusCode::OK,
+                "max-age=300, public",
+            ),
+            (
+                "acct:missing@example.com",
+                StatusCode::NOT_FOUND,
+                "max-age=60",
+            ),
+            ("acct:gone@example.com", StatusCode::GONE, "max-age=60"),
+            ("alice%40example.com", StatusCode::BAD_REQUEST, "no-store"),
+            ("acct:boom@example.com", StatusCode::BAD_GATEWAY, "no-store"),
+        ];
+        for (resource, status, cache) in cases {
+            let resp = get_response(
+                state.clone(),
+                &format!("/.well-known/webfinger?resource={resource}"),
+            )
+            .await;
+            assert_eq!(resp.status(), status, "{resource}");
+            assert_eq!(header(&resp, "cache-control"), Some(cache), "{resource}");
+            assert_eq!(header(&resp, "access-control-allow-origin"), Some("*"));
+        }
+
+        let resp = get_response(
+            state_with(vec![]).await,
+            "/.well-known/webfinger?resource=acct:alice@example.com",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(header(&resp, "cache-control"), Some("no-store"));
+        assert_eq!(header(&resp, "access-control-allow-origin"), Some("*"));
     }
 
     #[tokio::test]

@@ -46,9 +46,17 @@ impl axum::response::IntoResponse for Error {
             "error": msg
         });
 
+        // Definitive negatives may be cached briefly; bad requests and
+        // transient failures must never be.
+        let cache_control = match status {
+            StatusCode::NOT_FOUND | StatusCode::GONE => "max-age=60",
+            _ => "no-store",
+        };
+
         let mut builder = axum::response::Response::builder()
             .status(status)
-            .header("Content-Type", "application/json");
+            .header("Content-Type", "application/json")
+            .header("Cache-Control", cache_control);
 
         // 503s are transient while the watcher recovers.
         if matches!(self, Error::NoBackends) {
