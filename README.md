@@ -78,8 +78,16 @@ spec:
 | Path | Response |
 |---|---|
 | `GET /.well-known/webfinger?resource=<uri>[&rel=...]` | Merged JRD as `application/jrd+json`. The resource may be any URI (`acct:`, `https:`, ...). |
+| `GET /.well-known/host-meta` | Static XRD (`application/xrd+xml`) whose `lrdd` link template is `https://<Host>/.well-known/webfinger?resource={uri}`, built from the request's `Host` header. `404` if the host is outside `SERVED_DOMAINS` |
+| `GET /.well-known/host-meta.json` | The same document as JRD (`application/jrd+json`) |
 | `GET /healthz` (alias `/health`) | Liveness: always `200` with backend count and seconds since the last HTTPRoute sync |
 | `GET /readyz` | Readiness: `200` once the first HTTPRoute sync completed, `503` before |
+
+host-meta ([RFC 6415](https://www.rfc-editor.org/rfc/rfc6415)) is only served where the
+deployment routes those paths to fingerjoin (for example, two extra `Exact` path matches on the
+domain's HTTPRoute). Do **not** route them on a domain where an ActivityPub server already
+serves its own host-meta — keep that server's document, since two answers for one domain
+confuse remote servers.
 
 WebFinger status codes follow federation semantics — a definitive negative answer is
 only given when every backend answered:

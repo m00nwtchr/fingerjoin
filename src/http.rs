@@ -6,7 +6,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{Query, State},
-    http::{Method, StatusCode},
+    http::{HeaderMap, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -17,6 +17,9 @@ use tracing::{Level, debug, info, warn};
 
 /// Cap on concurrent backend requests per incoming query.
 const MAX_IN_FLIGHT: usize = 10;
+
+/// host-meta documents are static per host, so they may be cached for long.
+const HOST_META_CACHE_CONTROL: &str = "max-age=3600, public";
 
 #[derive(Clone)]
 pub struct AppState {
@@ -55,6 +58,8 @@ pub fn app(state: AppState) -> Router {
 
     let webfinger = Router::new()
         .route("/.well-known/webfinger", get(handle_webfinger))
+        .route("/.well-known/host-meta", get(handle_host_meta))
+        .route("/.well-known/host-meta.json", get(handle_host_meta_json))
         .layer(cors)
         .layer(
             TraceLayer::new_for_http()
@@ -146,6 +151,78 @@ async fn handle_webfinger(
         .expect("static response must build"))
 }
 
+/// The `lrdd` template pointing at this host's WebFinger endpoint (RFC 6415).
+///
+/// The host comes from the Host header (or the HTTP/2 `:authority`) and is
+/// round-tripped through URL parsing so that only a plain `host[:port]` can
+/// reach the documents. Hosts outside `SERVED_DOMAINS` get a 404.
+fn lrdd_template(state: &AppState, headers: &HeaderMap, uri: &Uri) -> Result<String, Error> {
+    let raw = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| uri.authority().map(|a| a.as_str()))
+        .ok_or(Error::InvalidHost)?;
+    let url = url::Url::parse(&format!("https://{raw}")).map_err(|_| Error::InvalidHost)?;
+    let host = url.host_str().ok_or(Error::InvalidHost)?;
+    if url.path() != "/"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-.[]:".contains(c))
+    {
+        return Err(Error::InvalidHost);
+    }
+    if !state.serves(host) {
+        return Err(Error::ResourceNotFound);
+    }
+    let authority = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    };
+    Ok(format!(
+        "https://{authority}/.well-known/webfinger?resource={{uri}}"
+    ))
+}
+
+fn host_meta_response(content_type: &str, body: String) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", content_type)
+        .header("Cache-Control", HOST_META_CACHE_CONTROL)
+        .body(Body::from(body))
+        .expect("static response must build")
+}
+
+async fn handle_host_meta(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Result<Response, Error> {
+    let template = lrdd_template(&state, &headers, &uri)?;
+    let body = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <XRD xmlns=\"http://docs.oasis-open.org/ns/xri/xrd-1.0\">\n  \
+         <Link rel=\"lrdd\" template=\"{template}\"/>\n\
+         </XRD>\n"
+    );
+    Ok(host_meta_response("application/xrd+xml", body))
+}
+
+async fn handle_host_meta_json(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Result<Response, Error> {
+    let template = lrdd_template(&state, &headers, &uri)?;
+    let body = serde_json::json!({
+        "links": [{"rel": "lrdd", "template": template}],
+    });
+    Ok(host_meta_response("application/jrd+json", body.to_string()))
+}
+
 async fn handle_healthz(State(state): State<AppState>) -> Response {
     let backends = state.backends.get_all().await.len();
     let last_sync_seconds = state.backends.last_sync_age().await.map(|d| d.as_secs());
@@ -203,6 +280,19 @@ mod tests {
     async fn get_response(state: AppState, uri: &str) -> Response {
         app(state)
             .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn get_with_host(state: AppState, uri: &str, host: &str) -> Response {
+        app(state)
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("host", host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap()
     }
@@ -515,6 +605,70 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_host_meta_xrd() {
+        let resp = get_with_host(
+            state_with(vec![]).await,
+            "/.well-known/host-meta",
+            "Example.com",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(header(&resp, "content-type"), Some("application/xrd+xml"));
+        assert_eq!(header(&resp, "cache-control"), Some("max-age=3600, public"));
+        assert_eq!(header(&resp, "access-control-allow-origin"), Some("*"));
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(body.contains(r#"<XRD xmlns="http://docs.oasis-open.org/ns/xri/xrd-1.0">"#));
+        assert!(body.contains(
+            r#"<Link rel="lrdd" template="https://example.com/.well-known/webfinger?resource={uri}"/>"#
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_host_meta_json() {
+        let resp = get_with_host(
+            state_with(vec![]).await,
+            "/.well-known/host-meta.json",
+            "example.com:8443",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(header(&resp, "content-type"), Some("application/jrd+json"));
+        assert_eq!(header(&resp, "cache-control"), Some("max-age=3600, public"));
+        assert_eq!(header(&resp, "access-control-allow-origin"), Some("*"));
+        let body = body_json(resp).await;
+        assert_eq!(
+            body,
+            serde_json::json!({"links": [{
+                "rel": "lrdd",
+                "template": "https://example.com:8443/.well-known/webfinger?resource={uri}",
+            }]})
+        );
+    }
+
+    #[tokio::test]
+    async fn test_host_meta_respects_served_domains() {
+        let mut state = state_with(vec![]).await;
+        state.served_domains = Arc::new(vec!["example.com".to_string()]);
+        for path in ["/.well-known/host-meta", "/.well-known/host-meta.json"] {
+            let ok = get_with_host(state.clone(), path, "example.com").await;
+            assert_eq!(ok.status(), StatusCode::OK, "{path}");
+            let other = get_with_host(state.clone(), path, "other.example").await;
+            assert_eq!(other.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_host_meta_rejects_malformed_host() {
+        for host in ["a@example.com", "example.com/x", "exa\"mple.com"] {
+            let resp =
+                get_with_host(state_with(vec![]).await, "/.well-known/host-meta", host).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{host}");
+            assert_eq!(header(&resp, "cache-control"), Some("no-store"));
+        }
     }
 
     #[tokio::test]
