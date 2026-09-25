@@ -266,6 +266,14 @@ mod tests {
         );
         // Higher priority backend wins the contested property.
         assert_eq!(body["properties"]["http://example.com/ns/variant"], "b");
+        // Subscribe links differing only in `template` both survive.
+        assert_eq!(
+            links
+                .iter()
+                .filter(|l| l["rel"] == "http://ostatus.org/schema/1.0/subscribe")
+                .count(),
+            2
+        );
         // Nonstandard `template` member passes through.
         assert!(
             links

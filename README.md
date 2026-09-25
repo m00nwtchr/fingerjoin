@@ -26,7 +26,8 @@ for its own resources, with no per-application configuration beyond an annotatio
   followed). `rel` query parameters are forwarded too.
 - Successful JRD responses are merged in priority order (higher `priority` annotation
   wins): the first subject wins, properties keep the first value per key, aliases are
-  combined and deduplicated, and links are deduplicated by (`rel`, `href`). Nonstandard
+  combined and deduplicated, and links are deduplicated by (`rel`, `href`) plus any
+  nonstandard members, so href-less links differing only in `template` both survive. Nonstandard
   JRD members (such as the `template` on Mastodon's subscribe link) pass through
   unchanged. If the query carried `rel` parameters, the merged links are filtered
   accordingly (RFC 7033 §4.3).
