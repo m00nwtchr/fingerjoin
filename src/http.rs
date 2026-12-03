@@ -354,6 +354,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_backend_access_error_with_peer_not_found_is_502() {
+        let a = spawn_mock_backend("a").await;
+        let b = spawn_mock_backend("b").await;
+        let state = state_with(vec![backend(&a, 50), backend(&b, 60)]).await;
+        for resource in [
+            "acct:missing-unauthorized@example.com",
+            "acct:missing-forbidden@example.com",
+        ] {
+            let resp = get_response(
+                state.clone(),
+                &format!("/.well-known/webfinger?resource={resource}"),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_GATEWAY, "{resource}");
+        }
+    }
+
+    #[tokio::test]
     async fn test_mixed_failure_and_not_found_is_502() {
         // One backend says 404, another is down: the answer is unknown, so
         // the retryable status must win over the definitive 404.

@@ -26,11 +26,11 @@ pub enum FetchOutcome {
     NotFound,
     /// Backend answered 410: the resource existed and is permanently gone.
     Gone,
-    /// Backend answered another 4xx: it declines to serve this resource
-    /// form (e.g. GoToSocial rejects `acct:@domain` with 400). Definitive
-    /// like a 404, so it must not poison the aggregate into a 502.
+    /// Backend declined the resource form (e.g. GoToSocial rejects
+    /// `acct:@domain` with 400). This is definitive like a 404.
     Declined,
-    /// Transport error, 5xx, oversized or unparseable body.
+    /// Transport error, access error (401/403), unexpected status, or an
+    /// oversized or unparseable body.
     Failed,
 }
 
@@ -91,6 +91,10 @@ pub async fn fetch_jrd(
         StatusCode::GONE => {
             debug!(backend = %backend.name, "backend reports the resource gone");
             return FetchOutcome::Gone;
+        }
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            warn!(backend = %backend.name, status = %status, "backend denied access");
+            return FetchOutcome::Failed;
         }
         s if s.is_client_error() => {
             debug!(backend = %backend.name, status = %s, "backend declined the resource");

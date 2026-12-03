@@ -1,6 +1,8 @@
 //! In-process mock WebFinger backend for tests.
 //!
 //! Behavior keys off the local part of the queried resource:
+//! `missing-unauthorized` and `missing-forbidden` → 401 and 403 from variant
+//! "a" and 404 from other variants,
 //! `missing` → 404, `gone` → 410, `boom` → 500, `huge` → an oversized body,
 //! `decline` → 400 from variant "a" only (mimicking GoToSocial rejecting
 //! `acct:@domain` while other backends still answer), anything else → a JRD
@@ -49,6 +51,12 @@ async fn mock_handler(
         return StatusCode::BAD_REQUEST.into_response();
     };
 
+    if variant == "a" && resource.contains("missing-unauthorized") {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if variant == "a" && resource.contains("missing-forbidden") {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if resource.contains("missing") {
         return StatusCode::NOT_FOUND.into_response();
     }
