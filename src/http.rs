@@ -138,7 +138,7 @@ async fn handle_readyz(State(state): State<AppState>) -> Response {
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
                 "status": "unready",
-                "reason": "awaiting first HTTPRoute sync",
+                "reason": "awaiting first Service sync",
             })),
         )
             .into_response()
@@ -382,11 +382,16 @@ mod tests {
 
         let resp = get_response(state.clone(), "/readyz").await;
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body_json(resp).await["reason"], "awaiting first Service sync");
 
         // An empty-but-completed sync still counts as ready.
         st.update(vec![]).await;
         let resp = get_response(state, "/readyz").await;
         assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(resp).await,
+            serde_json::json!({"status": "ready", "backends": 0})
+        );
     }
 
     #[tokio::test]

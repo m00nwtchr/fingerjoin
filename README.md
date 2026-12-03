@@ -74,7 +74,7 @@ spec:
 |---|---|
 | `GET /.well-known/webfinger?resource=<uri>[&rel=...]` | Merged JRD as `application/jrd+json`. The resource may be any URI (`acct:`, `https:`, ...). |
 | `GET /healthz` (alias `/health`) | Liveness: always `200` with backend count and seconds since the last HTTPRoute sync |
-| `GET /readyz` | Readiness: `200` once the first HTTPRoute sync completed, `503` before |
+| `GET /readyz` | Returns `503` with `awaiting first Service sync` before the first Service sync and `200` after it, even with zero backends |
 
 WebFinger status codes follow federation semantics — a definitive negative answer is
 only given when every backend answered:
