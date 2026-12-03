@@ -45,4 +45,44 @@ global:
 {{- end -}}
 {{- $_ := mergeOverwrite .Values (include "app-template.hardcodedValues" . | fromYaml) -}}
 
+{{- $controller := dig "controllers" "main" dict .Values -}}
+{{- $container := dig "containers" "main" dict $controller -}}
+{{- $probes := list -}}
+{{- range $name := list "liveness" "readiness" -}}
+  {{- $probe := dig "probes" $name dict $container -}}
+  {{- $httpGet := dig "spec" "httpGet" dict $probe -}}
+  {{- if and $probe.enabled $probe.custom $httpGet (not (hasKey $httpGet "port")) -}}
+    {{- $probes = append $probes $httpGet -}}
+  {{- end -}}
+{{- end -}}
+{{- $service := dig "service" "main" dict .Values -}}
+{{- $httpPort := dig "ports" "http" dict $service -}}
+{{- $defaultTarget := and $httpPort (dig "enabled" true $service)
+  (dig "enabled" true $httpPort) (not (hasKey $httpPort "targetPort")) -}}
+{{- if or $probes $defaultTarget -}}
+  {{- /* Read PORT using the same defaults and env rendering as the Deployment. */ -}}
+  {{- $object := include "bjw-s.common.lib.container.valuesToObject"
+    (dict "rootContext" . "controllerObject" $controller "containerType" "default" "id" "main" "values" $container) | fromYaml -}}
+  {{- $env := include "bjw-s.common.lib.container.field.env" (dict "ctx" (dict "rootContext" . "containerObject" $object)) -}}
+  {{- $port := "" -}}
+  {{- if not $object.envFrom -}}
+    {{- $port = "8080" -}}{{/* The application default when PORT is unset. */}}
+  {{- end -}}
+  {{- range ($env | default "[]" | fromYamlArray) -}}
+    {{- if eq .name "PORT" -}}
+      {{- $port = get . "value" | toString -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $number := atoi $port -}}
+  {{- if or (not (regexMatch "^[+]?[0-9]+$" $port)) (lt $number 1) (gt $number 65535) -}}
+    {{- fail "set controllers.main.containers.main.env.PORT to a port from 1 to 65535, or explicitly set the probe ports and Service targetPort" -}}
+  {{- end -}}
+  {{- range $probes -}}
+    {{- $_ := set . "port" $number -}}
+  {{- end -}}
+  {{- if $defaultTarget -}}
+    {{- $_ := set $httpPort "targetPort" $number -}}
+  {{- end -}}
+{{- end -}}
+
 {{- include "bjw-s.common.loader.generate" . -}}
