@@ -26,8 +26,10 @@ for its own resources, with no per-application configuration beyond an annotatio
   followed). `rel` query parameters are forwarded too.
 - Successful JRD responses are merged in priority order (higher `priority` annotation
   wins): the first subject wins, properties keep the first value per key, aliases are
-  combined and deduplicated, and links are deduplicated by (`rel`, `href`). Nonstandard
-  JRD members (such as the `template` on Mastodon's subscribe link) pass through
+  combined and deduplicated. Links with the same `rel` and `href` keep the first link
+  per explicit media type. An untyped link collapses with the first matching typed
+  link when one exists. Nonstandard JRD members (such as the `template` on
+  Mastodon's subscribe link) pass through
   unchanged. If the query carried `rel` parameters, the merged links are filtered
   accordingly (RFC 7033 §4.3).
 - Responses carry `Access-Control-Allow-Origin: *`, as required for browser-based
