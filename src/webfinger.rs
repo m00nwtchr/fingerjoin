@@ -55,15 +55,16 @@ pub fn parse_jrd(bytes: &[u8]) -> Result<JrdResource, Error> {
 /// Merge JRD responses from multiple backends into one document.
 ///
 /// Backends with a higher priority value win: the first non-empty subject is
-/// kept, links are deduplicated by (`rel`, `href`) keeping the first seen, and
-/// properties keep the first value per key. Aliases are concatenated and
-/// deduplicated. Links without a `rel` are dropped (rel is required by RFC
-/// 7033 §4.4.4.1).
+/// kept, properties keep the first value per key, and aliases are concatenated
+/// and deduplicated. Links with the same `rel` and `href` keep the first link
+/// per explicit media type. An untyped link collapses with the first matching
+/// link, gaining its type if the untyped link came first.
+/// Links without a `rel` are dropped (rel is required by RFC 7033 §4.4.4.1).
 pub fn merge_jrd(mut responses: Vec<(u16, JrdResource)>) -> JrdResource {
     responses.sort_by_key(|r| std::cmp::Reverse(r.0));
 
     let mut result = JrdResource::default();
-    let mut seen_links: HashSet<(String, Option<String>)> = HashSet::new();
+    let mut seen_links: HashMap<_, HashMap<_, usize>> = HashMap::new();
     let mut seen_aliases: HashSet<String> = HashSet::new();
 
     for (_, resp) in responses {
@@ -85,7 +86,19 @@ pub fn merge_jrd(mut responses: Vec<(u16, JrdResource)>) -> JrdResource {
             let Some(rel) = link.rel.clone() else {
                 continue;
             };
-            if seen_links.insert((rel, link.href.clone())) {
+            let matching_links = seen_links.entry((rel, link.href.clone())).or_default();
+            if (link.media_type.is_none() && !matching_links.is_empty())
+                || matching_links.contains_key(&link.media_type)
+            {
+                continue;
+            }
+
+            if let Some(index) = matching_links.remove(&None) {
+                // Preserve the earlier link's position, titles, and properties.
+                result.links[index].media_type = link.media_type.clone();
+                matching_links.insert(link.media_type, index);
+            } else {
+                matching_links.insert(link.media_type.clone(), result.links.len());
                 result.links.push(link);
             }
         }
@@ -206,6 +219,54 @@ mod tests {
         assert_eq!(merged.aliases.len(), 3);
         // Same (rel, href) from both backends collapses to one link.
         assert_eq!(merged.links.len(), 1);
+        assert_eq!(merged.links[0].media_type.as_deref(), Some("text/html"));
+    }
+
+    #[test]
+    fn test_merge_keeps_distinct_explicit_media_types() {
+        let high = jrd(
+            r#"{"links":[{"rel":"self","href":"https://example.com/actor","type":"application/activity+json","extension":true}]}"#,
+        );
+        let low = jrd(
+            r#"{"links":[{"rel":"self","href":"https://example.com/actor","type":"application/ld+json","extension":true}]}"#,
+        );
+        let expected = [high.links[0].clone(), low.links[0].clone()];
+
+        let merged = merge_jrd(vec![(10, low), (100, high)]);
+        assert_eq!(merged.links, expected);
+    }
+
+    #[test]
+    fn test_merge_keeps_highest_priority_link_for_identical_media_types() {
+        let low = jrd(
+            r#"{"links":[{"rel":"self","href":"https://example.com/actor","type":"application/activity+json","titles":{"en":"Low"},"properties":{"https://example.com/property":"low"}}]}"#,
+        );
+        let high = jrd(
+            r#"{"links":[{"rel":"self","href":"https://example.com/actor","type":"application/activity+json","titles":{"en":"High"},"properties":{"https://example.com/property":null}}]}"#,
+        );
+        let expected = high.links.clone();
+
+        let merged = merge_jrd(vec![(10, low), (100, high)]);
+        assert_eq!(merged.links, expected);
+    }
+
+    #[test]
+    fn test_merge_untyped_link_gains_first_type_and_keeps_other_types() {
+        let untyped = jrd(
+            r#"{"links":[{"rel":"self","href":"https://example.com/actor","titles":{"en":"High"},"properties":{"https://example.com/property":null}},{"rel":"alternate","href":"https://example.com/profile"}]}"#,
+        );
+        let first_typed = jrd(
+            r#"{"links":[{"rel":"self","href":"https://example.com/actor","type":"application/activity+json","titles":{"en":"Medium"}}]}"#,
+        );
+        let second_typed = jrd(
+            r#"{"links":[{"rel":"self","href":"https://example.com/actor","type":"application/ld+json","titles":{"en":"Low"}}]}"#,
+        );
+        let mut expected = untyped.links.clone();
+        expected[0].media_type = first_typed.links[0].media_type.clone();
+        expected.push(second_typed.links[0].clone());
+
+        let merged = merge_jrd(vec![(10, second_typed), (100, untyped), (50, first_typed)]);
+        assert_eq!(merged.links, expected);
     }
 
     #[test]
