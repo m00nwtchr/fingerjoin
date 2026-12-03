@@ -6,6 +6,7 @@
 //! `acct:@domain` while other backends still answer), anything else → a JRD
 //! echoing the resource as subject, with links and aliases parameterized by
 //! the backend's `variant` so merges are observable.
+//! `partial-failure` returns 500 from variant "a" and a JRD from the others.
 
 use axum::{
     extract::Query,
@@ -55,7 +56,7 @@ async fn mock_handler(
     if resource.contains("gone") {
         return StatusCode::GONE.into_response();
     }
-    if resource.contains("boom") {
+    if resource.contains("boom") || (resource.contains("partial-failure") && variant == "a") {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     if resource.contains("decline") && variant == "a" {

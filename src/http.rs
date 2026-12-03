@@ -111,9 +111,14 @@ async fn handle_webfinger(
     filter_rels(&mut merged, &rels);
     let body = to_json_bytes(&merged)?;
 
-    Ok(Response::builder()
+    let mut response = Response::builder()
         .status(StatusCode::OK)
-        .header("Content-Type", "application/jrd+json")
+        .header("Content-Type", "application/jrd+json");
+    if out.failed > 0 {
+        response = response.header("Cache-Control", "no-store");
+    }
+
+    Ok(response
         .body(Body::from(body))
         .expect("static response must build"))
 }
@@ -337,9 +342,41 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get("cache-control").is_none());
         let body = body_json(resp).await;
         assert_eq!(body["subject"], "acct:decline@example.com");
         assert_eq!(body["properties"]["http://example.com/ns/variant"], "b");
+    }
+
+    #[tokio::test]
+    async fn test_success_with_backend_failure_is_not_cached() {
+        let a = spawn_mock_backend("a").await;
+        let b = spawn_mock_backend("b").await;
+        let c = spawn_mock_backend("c").await;
+        let resp = get_response(
+            state_with(vec![backend(&a, 50), backend(&b, 60), backend(&c, 70)]).await,
+            "/.well-known/webfinger?resource=acct:partial-failure@example.com",
+        )
+        .await;
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+        let body = body_json(resp).await;
+        assert_eq!(body["subject"], "acct:partial-failure@example.com");
+        let self_links: Vec<_> = body["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|link| link["rel"] == "self")
+            .map(|link| link["href"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            self_links,
+            [
+                "https://c.example.com/users/user",
+                "https://b.example.com/users/user",
+            ]
+        );
     }
 
     #[tokio::test]
