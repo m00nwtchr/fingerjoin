@@ -97,6 +97,11 @@ is included:
 helm install fingerjoin oci://ghcr.io/m00nwtchr/charts/fingerjoin -n fingerjoin --create-namespace
 ```
 
+In Helm, set `controllers.main.containers.main.env.PORT` to change the listen port,
+both default probe ports, and the default Service target port. The Service exposes
+port 80 by default. If you supply `PORT` at runtime through `valueFrom` or `envFrom`,
+set the HTTP probe ports and Service target port explicitly.
+
 fingerjoin needs `get`/`list`/`watch` on `httproutes.gateway.networking.k8s.io`
 cluster-wide; the chart ships the ClusterRole and binding.
 
